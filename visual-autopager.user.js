@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动翻页 · 可视化规则
 // @namespace    local.visual-autopager
-// @version      1.8.2
+// @version      1.8.3
 // @description  多站点自动翻页：全站菜单入口、规则按需运行、配置界面延迟创建。
 // @homepageURL  https://github.com/1789984734/visual-autopager
 // @supportURL   https://github.com/1789984734/visual-autopager/issues
@@ -25,7 +25,7 @@
   if (window.top !== window.self || document.getElementById('vap-ui-host')) return;
 
   const STORE = 'visual-autopager.rules.v1';
-  const OPENED_TTL = 3 * 24 * 60 * 60 * 1000;
+  const OPENED_TTL = 7 * 24 * 60 * 60 * 1000;
   const RECYCLE_INTERVAL = 200;
   const INITIAL_QUIET = 800;
   const INITIAL_LIMIT = 10000;
@@ -110,8 +110,8 @@
           <label class="check"><input id="auto" type="checkbox" checked>匹配页面时自动加载</label>
           <label class="check"><input id="openInNewTab" type="checkbox">条目链接在后台新标签页打开</label>
           <p class="muted">普通单击后停留在当前页。适用于当前及追加条目的网页链接；锚点、下载、分页和组合键点击保留原行为。</p>
-          <label class="check"><input id="markOpenedLinks" type="checkbox">标记最近三天打开过的链接</label>
-          <p class="muted">已打开的条目链接文字变灰，本机保存 72 小时；再次打开重新计时。</p>
+          <label class="check"><input id="markOpenedLinks" type="checkbox">标记最近七天打开过的链接</label>
+          <p class="muted">已打开的条目链接文字变灰，本机保存 168 小时；再次打开重新计时。</p>
           <label class="check"><input id="alignPageDown" type="checkbox">Page Down 按整排卡片滚动</label>
           <p class="muted">从底部尚未完整显示的一排开始；适用于等高卡片网格。超高条目分段阅读。</p>
           <details><summary>加载设置</summary>
