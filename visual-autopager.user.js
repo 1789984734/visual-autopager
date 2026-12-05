@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动翻页 · 可视化规则
 // @namespace    local.visual-autopager
-// @version      1.8.4
+// @version      1.8.5
 // @description  多站点自动翻页：全站菜单入口、规则按需运行、配置界面延迟创建。
 // @homepageURL  https://github.com/1789984734/visual-autopager
 // @supportURL   https://github.com/1789984734/visual-autopager/issues
@@ -28,6 +28,7 @@
   const OPENED_TTL = 7 * 24 * 60 * 60 * 1000;
   const RECYCLE_INTERVAL = 200;
   const RECYCLE_BUFFER_PAGES = 30;
+  const RECYCLED_ANCHOR_LIMIT = 256;
   const INITIAL_QUIET = 800;
   const INITIAL_LIMIT = 10000;
   const LABELS = { idle: '自动加载中', loading: '正在加载', paused: '已暂停', error: '加载失败', done: '已结束' };
@@ -252,6 +253,12 @@
     if (activeSiteRules.length) initTimer = setTimeout(() => scheduleStart(), 350);
   }
 
+  function decodedAnchor(fragment) {
+    const anchor = fragment.split(':~:', 1)[0];
+    if (anchor.toLowerCase() === 'top') return '';
+    try { return decodeURIComponent(anchor); } catch { return null; }
+  }
+
   function samePageRoute(before, after) {
     if (before === after) return true;
     const split = (url) => {
@@ -262,11 +269,9 @@
     const [newPage, newFragment] = split(after);
     if (oldPage !== newPage) return false;
     const pageAnchor = (fragment) => {
-      const anchor = fragment.split(':~:')[0];
-      if (!anchor || anchor.toLowerCase() === 'top') return true;
-      let name;
-      try { name = decodeURIComponent(anchor); } catch { return false; }
-      return Boolean(document.getElementById(name)) || engine?.discardedAnchors.has(name) || [...document.getElementsByName(name)].some((el) => el.localName === 'a');
+      const name = decodedAnchor(fragment);
+      if (name === null) return false;
+      return !name || Boolean(document.getElementById(name)) || engine?.discardedAnchors.has(name) || [...document.getElementsByName(name)].some((el) => el.localName === 'a');
     };
     // Preserve known document anchors; unknown hashes may belong to a site router.
     return pageAnchor(oldFragment) && pageAnchor(newFragment);
@@ -912,7 +917,7 @@
       const items = [...container.querySelectorAll(pager.rule.items)].filter((item) => !item.hasAttribute('data-vap-spacer'));
       if (items.some((item) => item.parentElement !== container) || ['HTML', 'BODY'].includes(container.tagName)) return this.block('网站重绘后的条目结构已变化，已停止，请刷新或调整规则。');
       const native = items.filter((item) => !this.nodes.has(item));
-      const expected = pager.removedPages ? [] : this.firstKeys;
+      const expected = this.firstKeys;
       if (expected.length && !native.length) return this.retry();
       if (native.length !== expected.length || native.some((item, index) => itemKey(item, this.base) !== expected[index])) return this.block('网站重绘后列表内容已变化，未恢复旧内容，请刷新页面。');
       const ordered = pager.pages.filter((page) => page.number > 1).flatMap((page) => page.nodes);
@@ -1175,6 +1180,22 @@
       if (this.spacer.firstElementChild) this.spacer.firstElementChild.style.setProperty('height', `${this.spacerHeight}px`, 'important');
     }
 
+    rememberDiscardedAnchor(name) {
+      if (!name) return;
+      this.discardedAnchors.delete(name);
+      this.discardedAnchors.add(name);
+    }
+
+    pruneDiscardedAnchors() {
+      if (this.discardedAnchors.size <= RECYCLED_ANCHOR_LIMIT) return;
+      const activeAnchor = decodedAnchor(location.hash.slice(1));
+      const previousAnchor = decodedAnchor(new URL(this.route).hash.slice(1));
+      for (const name of this.discardedAnchors) {
+        if (this.discardedAnchors.size <= RECYCLED_ANCHOR_LIMIT) break;
+        if (name !== activeAnchor && name !== previousAnchor) this.discardedAnchors.delete(name);
+      }
+    }
+
     recycleOldPages() {
       if (!this.rule.recyclePages || !this.rule.enabled || needsRefresh || this.pages.length <= this.rule.retainedPages || this.disposed) return;
       if (!this.container.isConnected) return this.blockRecycling('内容容器已变化，旧页回收已暂停。');
@@ -1267,8 +1288,8 @@
         page.nodes.forEach((node) => this.recovery?.nodes.delete(node));
         for (const node of page.nodes) {
           for (const el of [node, ...node.querySelectorAll('[id],a[name]')]) {
-            if (el.id) this.discardedAnchors.add(el.id);
-            if (el.localName === 'a' && el.getAttribute('name')) this.discardedAnchors.add(el.getAttribute('name'));
+            this.rememberDiscardedAnchor(el.id);
+            if (el.localName === 'a') this.rememberDiscardedAnchor(el.getAttribute('name'));
           }
           if (node.localName === 'a') { this.originalLinkAttributes.delete(node); this.openedMarks?.forgetLink(node); }
           node.querySelectorAll('a').forEach((link) => { this.originalLinkAttributes.delete(link); this.openedMarks?.forgetLink(link); });
@@ -1277,8 +1298,10 @@
         page.nodes.length = 0;
         page.keys.clear();
       }
+      this.pruneDiscardedAnchors();
       const bufferWasFull = this.recycleBufferFull;
       this.pages.splice(0, cut);
+      if (!this.removedPages && this.recovery) this.recovery.firstKeys.length = 0;
       this.removedPages += cut;
       this.removedItems += nodes.length;
       if (this.container.localName === 'ol') this.container.start = (this.originalListStart === null ? 1 : Number(this.originalListStart)) + this.removedItems - 1;
