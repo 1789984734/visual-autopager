@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动翻页 · 可视化规则
 // @namespace    local.visual-autopager
-// @version      1.8.3
+// @version      1.8.4
 // @description  多站点自动翻页：全站菜单入口、规则按需运行、配置界面延迟创建。
 // @homepageURL  https://github.com/1789984734/visual-autopager
 // @supportURL   https://github.com/1789984734/visual-autopager/issues
@@ -27,6 +27,7 @@
   const STORE = 'visual-autopager.rules.v1';
   const OPENED_TTL = 7 * 24 * 60 * 60 * 1000;
   const RECYCLE_INTERVAL = 200;
+  const RECYCLE_BUFFER_PAGES = 30;
   const INITIAL_QUIET = 800;
   const INITIAL_LIMIT = 10000;
   const LABELS = { idle: '自动加载中', loading: '正在加载', paused: '已暂停', error: '加载失败', done: '已结束' };
@@ -120,7 +121,7 @@
             <label class="field"><span>Page Down 顶部避让</span><select id="pageDownOffsetMode"><option value="auto">自动识别顶部遮挡</option><option value="manual">手动指定高度</option></select></label>
             <label class="field"><span>Page Down 顶部预留高度（px）</span><input id="pageDownOffset" type="number" value="0" min="0" max="400" disabled><small class="muted">手动模式覆盖自动识别；填写 0 表示不预留。</small></label>
             <label class="field"><span>提前加载距离（px）</span><input id="preload" type="number" value="800" min="0" max="4000" step="100"></label>
-            <label class="field"><span>累计加载页数上限（含当前页）</span><input id="maxPages" type="number" value="30" min="2" max="200"></label>
+            <label class="field"><span>累计加载页数上限（含当前页）</span><input id="maxPages" type="number" value="30" min="2" max="200"><small class="muted">仅在关闭旧页回收时生效。</small></label>
             <label class="check"><input id="dedupe" type="checkbox" checked>跳过重复条目</label>
             <label class="check"><input id="recyclePages" type="checkbox">回收离开视口的旧页（不恢复）</label>
             <label class="field"><span>最多保留内容页数</span><input id="retainedPages" type="number" value="10" min="1" max="50" disabled></label>
@@ -293,9 +294,17 @@
     $('pageDownOffset').disabled = $('pageDownOffsetMode').value !== 'manual';
     $('recyclePages').checked = rule?.recyclePages === true;
     $('retainedPages').value = rule?.retainedPages ?? 10;
-    $('retainedPages').disabled = !$('recyclePages').checked;
     $('preload').value = rule?.preload ?? 800;
     $('maxPages').value = rule?.maxPages ?? 30;
+    syncRecycleSettings();
+  }
+
+  function syncRecycleSettings() {
+    const recycling = $('recyclePages').checked;
+    const maxPages = $('maxPages');
+    $('retainedPages').disabled = !recycling;
+    if (recycling && (!maxPages.value || !maxPages.validity.valid)) maxPages.value = maxPages.defaultValue;
+    maxPages.disabled = recycling;
   }
 
   function draftRule() {
@@ -995,6 +1004,10 @@
 
     notify() { if (!this.disposed) renderStatus(this); }
 
+    get recycleBufferFull() {
+      return this.rule.recyclePages && this.pages.length >= this.rule.retainedPages + RECYCLE_BUFFER_PAGES;
+    }
+
     configurePageDown() {
       document.removeEventListener('keydown', this.pageDownHandler);
       if (!this.disposed && this.rule.enabled && this.rule.alignPageDown) document.addEventListener('keydown', this.pageDownHandler);
@@ -1264,6 +1277,7 @@
         page.nodes.length = 0;
         page.keys.clear();
       }
+      const bufferWasFull = this.recycleBufferFull;
       this.pages.splice(0, cut);
       this.removedPages += cut;
       this.removedItems += nodes.length;
@@ -1271,6 +1285,7 @@
       this.spacer.dataset.vapRemovedPages = String(this.removedPages);
       this.recycleNote = `已回收 ${this.removedPages} 页旧内容，不再恢复。`;
       this.notify();
+      if (bufferWasFull && !this.recycleBufferFull) this.arm();
     }
 
     restoreItemLink(link) {
@@ -1356,6 +1371,7 @@
       if (this.recovery?.blocked || this.recovery?.pending) return;
       if (this.recovery && (!this.container.isConnected || !this.last.isConnected)) return this.recovery.schedule();
       if (!this.container.isConnected || !this.last.isConnected) return this.fail('页面内容被重新渲染，请刷新或重新配置规则。');
+      if (this.recycleBufferFull) return;
       this.observer = new IntersectionObserver((entries) => {
         if (entries.some((entry) => entry.isIntersecting)) this.load(false);
       }, { root: scrollRoot(this.container), rootMargin: `0px 0px ${this.rule.preload}px 0px`, threshold: 0 });
@@ -1420,15 +1436,22 @@
       this.arm();
     }
 
+    loadStopReason() {
+      if (!this.next) return '已加载到最后一页。';
+      if (this.seenPages.has(this.next)) return '下一页指向已加载页面，已停止。';
+      if (!this.rule.recyclePages && this.pageCount >= this.rule.maxPages) return `已达到 ${this.rule.maxPages} 页上限。`;
+      return '';
+    }
+
     async load(manual = true) {
       if (this.busy || this.disposed || needsRefresh || (this.state === 'done' && !this.recovery?.initial) || (!manual && this.state !== 'idle')) return;
       if (this.recovery?.blocked || this.recovery?.pending) return;
       if (this.recovery?.initial) return this.waitForInitial(manual);
       if (this.recovery && (!this.container.isConnected || !this.last.isConnected)) return this.recovery.schedule();
-      if (this.pageCount >= this.rule.maxPages) return this.finish(`已达到 ${this.rule.maxPages} 页上限。`);
-      if (!this.next) return this.finish('已加载到最后一页。');
-      if (this.seenPages.has(this.next)) return this.finish('下一页指向已加载页面，已停止。');
+      const stopReason = this.loadStopReason();
+      if (stopReason) return this.finish(stopReason);
       if (!samePageRoute(this.route, location.href) || !this.container.isConnected) return this.fail('页面已经变化，请重新配置规则。');
+      if (this.recycleBufferFull) return;
       const automatic = this.state === 'idle';
       this.busy = true;
       this.state = 'loading'; this.detail = `正在加载第 ${this.pageCount + 1} 页…`; this.observer?.disconnect(); this.notify();
@@ -1472,9 +1495,8 @@
         if (this.rule.recyclePages || this.rule.protectRepaint) this.pages.push({ number: this.pageCount, nodes: [...nodes], keys: pendingKeys });
         if (this.recovery) nodes.forEach((node) => this.recovery.nodes.add(node));
         this.source = result.url; this.next = next;
-        if (!next) this.finish('已加载到最后一页。');
-        else if (this.seenPages.has(next)) this.finish('下一页指向已加载页面，已停止。');
-        else if (this.pageCount >= this.rule.maxPages) this.finish(`已达到 ${this.rule.maxPages} 页上限。`);
+        const stopReason = this.loadStopReason();
+        if (stopReason) this.finish(stopReason);
         else {
           this.state = automatic ? 'idle' : 'paused';
           this.detail = `已追加 ${nodes.length} 个条目。${automatic ? '' : '可继续手动加载。'}`;
@@ -1500,11 +1522,16 @@
 
   function renderStatus(pager = engine) {
     if (!ui || !host.isConnected || $('panel').hidden) return;
-    setUIProperty('state', 'textContent', pager ? `${LABELS[pager.state]} · ${pager.pageCount} 页${pager.rule.recyclePages ? ` · 保留 ${pager.pages.length} 页` : ''}` : startupError ? '规则需要调整' : '尚未配置');
-    setUIProperty('status-detail', 'textContent', needsRefresh ? '新规则已保存，请刷新页面后应用。' : [pager?.detail || startupError || '配置后可自动追加下一页内容。', pager?.recycleNote, pager?.recoveryNote].filter(Boolean).join('\n'));
+    const waitingForRecycle = Boolean(pager?.recycleBufferFull && pager.state !== 'done' && pager.state !== 'error');
+    const recycleStatus = pager?.recycleBlocked ? '旧页回收受阻' : '等待旧页回收';
+    const detail = waitingForRecycle
+      ? (pager.recycleBlocked ? '保留内容过多，已暂停翻页，请检查回收提示。' : '向下滚动，旧页回收后可继续翻页。')
+      : pager?.detail || startupError || '配置后可自动追加下一页内容。';
+    setUIProperty('state', 'textContent', pager ? `${waitingForRecycle ? recycleStatus : LABELS[pager.state]} · ${pager.pageCount} 页${pager.rule.recyclePages ? ` · 保留 ${pager.pages.length} 页` : ''}` : startupError ? '规则需要调整' : '尚未配置');
+    setUIProperty('status-detail', 'textContent', needsRefresh ? '新规则已保存，请刷新页面后应用。' : [detail, pager?.recycleNote, pager?.recoveryNote].filter(Boolean).join('\n'));
     setUIProperty('toggle', 'disabled', !pager || pager.state === 'done' || needsRefresh);
     setUIProperty('toggle', 'textContent', !pager ? '开始自动加载' : ['idle', 'loading'].includes(pager.state) ? '暂停自动加载' : '继续自动加载');
-    setUIProperty('load', 'disabled', !pager || pager.busy || pager.state === 'done' || needsRefresh);
+    setUIProperty('load', 'disabled', !pager || pager.busy || pager.state === 'done' || pager.recycleBufferFull || needsRefresh);
     setUIProperty('load', 'textContent', pager?.state === 'error' ? '重试下一页' : '加载下一页');
     setUIProperty('refresh', 'hidden', !needsRefresh);
   }
@@ -1784,7 +1811,7 @@
   function bindUIEvents() {
     $('pageDownOffsetMode').addEventListener('change', () => { $('pageDownOffset').disabled = $('pageDownOffsetMode').value !== 'manual'; });
     $('close').addEventListener('click', closePanel);
-    $('recyclePages').addEventListener('change', () => { $('retainedPages').disabled = !$('recyclePages').checked; });
+    $('recyclePages').addEventListener('change', syncRecycleSettings);
     $('rules').addEventListener('change', () => { clearHighlights(); fillRule(readRules().find((r) => r.id === $('rules').value)); message(''); });
     ui.querySelectorAll('[data-pick]').forEach((button) => button.addEventListener('click', guard(() => startPicker(button.dataset.pick))));
     $('pick-parent').addEventListener('click', chooseParent);
