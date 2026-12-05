@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动翻页 · 可视化规则
 // @namespace    local.visual-autopager
-// @version      1.8.5
+// @version      1.8.6
 // @description  多站点自动翻页：全站菜单入口、规则按需运行、配置界面延迟创建。
 // @homepageURL  https://github.com/1789984734/visual-autopager
 // @supportURL   https://github.com/1789984734/visual-autopager/issues
@@ -29,6 +29,7 @@
   const RECYCLE_INTERVAL = 200;
   const RECYCLE_BUFFER_PAGES = 30;
   const RECYCLED_ANCHOR_LIMIT = 256;
+  const VISITED_PAGE_URL_LIMIT = 512;
   const INITIAL_QUIET = 800;
   const INITIAL_LIMIT = 10000;
   const LABELS = { idle: '自动加载中', loading: '正在加载', paused: '已暂停', error: '加载失败', done: '已结束' };
@@ -961,6 +962,33 @@
     }
   }
 
+  class PageVisits {
+    constructor(startURL) {
+      this.startURL = startURL;
+      this.recent = new Set();
+      this.checkpointURLs = [];
+      this.checkpointInterval = 1;
+      this.pagesSinceCheckpoint = 0;
+    }
+
+    has(url) {
+      return url === this.startURL || this.recent.has(url) || this.checkpointURLs.includes(url);
+    }
+
+    record(requestURL, responseURL) {
+      this.recent.add(requestURL);
+      this.recent.add(responseURL);
+      this.pagesSinceCheckpoint++;
+      if (this.pagesSinceCheckpoint === this.checkpointInterval) {
+        this.checkpointURLs = requestURL === responseURL ? [requestURL] : [requestURL, responseURL];
+        this.checkpointInterval *= 2;
+        this.pagesSinceCheckpoint = 0;
+      }
+      const recentLimit = VISITED_PAGE_URL_LIMIT - 1 - this.checkpointURLs.length;
+      while (this.recent.size > recentLimit) this.recent.delete(this.recent.values().next().value);
+    }
+  }
+
   class Pager {
     constructor(rule) {
       this.rule = rule;
@@ -970,7 +998,7 @@
       this.source = canonical(location.href);
       this.route = location.href;
       this.next = findNext(document, rule, this.source);
-      this.seenPages = new Set([this.source]);
+      this.pageVisits = new PageVisits(this.source);
       const base = documentBase(document, this.source);
       this.seenItems = new Set(items.map((item) => itemKey(item, base)).filter(Boolean));
       this.pageCount = 1;
@@ -1429,7 +1457,7 @@
       document.removeEventListener('keydown', this.pageDownHandler);
       this.stopRecycling(); this.restoreItemLinks();
       this.pages.forEach((page) => { page.nodes.length = 0; page.keys.clear(); });
-      this.pages.length = 0; this.seenItems.clear(); this.seenPages.clear(); this.discardedAnchors.clear();
+      this.pages.length = 0; this.seenItems.clear(); this.pageVisits = null; this.discardedAnchors.clear();
       this.spacer?.remove(); this.spacer = null;
       if (this.container.localName === 'ol') {
         if (this.originalListStart === null) this.container.removeAttribute('start');
@@ -1461,7 +1489,7 @@
 
     loadStopReason() {
       if (!this.next) return '已加载到最后一页。';
-      if (this.seenPages.has(this.next)) return '下一页指向已加载页面，已停止。';
+      if (this.pageVisits.has(this.next)) return '下一页指向已加载页面，已停止。';
       if (!this.rule.recyclePages && this.pageCount >= this.rule.maxPages) return `已达到 ${this.rule.maxPages} 页上限。`;
       return '';
     }
@@ -1485,7 +1513,7 @@
       try {
         const result = await requestPage(this.next, controller.signal);
         if (controller.signal.aborted || this.disposed || !samePageRoute(this.route, location.href)) return;
-        if (this.seenPages.has(result.url)) return this.finish('下一页重定向到了已加载页面，已停止。');
+        if (this.pageVisits.has(result.url)) return this.finish('下一页重定向到了已加载页面，已停止。');
         const { items } = findContent(result.doc, this.rule);
         const next = findNext(result.doc, this.rule, result.url);
         const base = documentBase(result.doc, result.url);
@@ -1512,7 +1540,7 @@
         this.container.append(fragment);
         this.syncItemLinks(nodes);
         this.last = nodes.at(-1);
-        this.seenPages.add(this.next); this.seenPages.add(result.url);
+        this.pageVisits.record(this.next, result.url);
         pendingKeys.forEach((key) => this.seenItems.add(key));
         this.pageCount++;
         if (this.rule.recyclePages || this.rule.protectRepaint) this.pages.push({ number: this.pageCount, nodes: [...nodes], keys: pendingKeys });
